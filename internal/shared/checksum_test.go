@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -61,6 +62,64 @@ func TestChecksumVerifyIgnoresHexCase(t *testing.T) {
 			c := &Checksum{Type: typ, Value: value}
 			if c.Verify(path) {
 				t.Errorf("%s %s: Verify = true, want false", typ, value)
+			}
+		}
+	}
+}
+
+func TestChecksumVerifyArchiveMemory(t *testing.T) {
+	const size = 16 * 1024 * 1024
+	path := filepath.Join(t.TempDir(), "large-sdk.tar.gz")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	h := sha256.New()
+	zeros := make([]byte, 32*1024)
+	for i := 0; i < size/len(zeros); i++ {
+		_, _ = h.Write(zeros)
+	}
+	for _, c := range []Checksum{
+		{Type: "sha256", Value: hex.EncodeToString(h.Sum(nil))},
+		{Type: "none"},
+	} {
+		t.Run(c.Type, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			ok := c.Verify(path)
+			runtime.ReadMemStats(&after)
+			if !ok {
+				t.Fatal("Verify = false, want true")
+			}
+			// Generous allowance for incidental allocations, but far below
+			// the archive size. The old os.ReadFile needs at least size bytes.
+			allocated := after.TotalAlloc - before.TotalAlloc
+			t.Logf("Verify allocated %d bytes for a %d-byte archive", allocated, size)
+			if allocated > 4*1024*1024 {
+				t.Errorf("Verify allocated %d bytes for a %d-byte archive; want <= 4 MiB", allocated, size)
+			}
+		})
+	}
+}
+
+func TestChecksumVerifyInvalidFile(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []Checksum{
+		{Type: "sha256", Value: "0000"},
+		{Type: "none"},
+		{Type: "unsupported"},
+	} {
+		for _, path := range []string{filepath.Join(dir, "missing"), dir} {
+			if c.Verify(path) {
+				t.Errorf("%s: Verify(%q) = true for invalid file", c.Type, path)
 			}
 		}
 	}
